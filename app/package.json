@@ -1,0 +1,18 @@
+{
+  "name": "gateway-wa",
+  "version": "2.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "7.2.4",
+    "node-sqlite3-wasm": "0.8.62",
+    "pino": "^9.6.0",
+    "qrcode-generator": "2.0.4"
+  },
+  "overrides": {
+    "@cacheable/node-cache": "npm:node-cache@5.1.2"
+  }
+}

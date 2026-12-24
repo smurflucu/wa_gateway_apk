@@ -1,0 +1,10 @@
+signing.*
+*.jks
+*.apk
+build/
+vendor/
+node_modules/
+data/
+*.db
+*.log
+*.idsig
