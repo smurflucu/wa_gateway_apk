@@ -2,15 +2,17 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { createRequire } from 'node:module'
-const { Database } = createRequire(import.meta.url)('node-sqlite3-wasm')
+import { makeCrypt } from './cryptdb.js'
 
 export const DATA = process.env.WA_DATA || path.join(process.cwd(), 'data')
 fs.mkdirSync(DATA, { recursive: true, mode: 0o700 })
 const FILE = path.join(DATA, 'gateway.db')
 // Kunci folder tertinggal kalau proses dimatikan paksa. Aman dihapus karena hanya ada satu proses server.
 fs.rmSync(FILE + '.lock', { recursive: true, force: true })
-const raw = new Database(FILE)
+// Kunci induk dijaga Android Keystore dan dikirim saat proses mulai
+const MASTER = process.env.WA_MASTER ? Buffer.from(process.env.WA_MASTER, 'hex') : crypto.createHash('sha256').update('mode-pengembangan').digest()
+delete process.env.WA_MASTER
+const opened = makeCrypt(MASTER)(FILE), raw = opened.db
 
 const nul = p => p.map(v => (v === undefined ? null : typeof v === 'boolean' ? Number(v) : v))
 export const db = {
@@ -36,6 +38,8 @@ export const db = {
 raw.exec(`
 PRAGMA synchronous=NORMAL;
 PRAGMA secure_delete=ON;
+PRAGMA temp_store=MEMORY;
+PRAGMA cache_size=-16000;
 CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, phone TEXT, status TEXT NOT NULL DEFAULT 'logged_out', created_at INTEGER);
 CREATE TABLE IF NOT EXISTS auth_state(session_id INTEGER, k TEXT, v TEXT, PRIMARY KEY(session_id,k)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER, direction TEXT, chat TEXT, sender TEXT, body TEXT, kind TEXT DEFAULT 'text',
@@ -64,9 +68,7 @@ CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT,
 for (const t of ['messages', 'auto_replies', 'schedules', 'broadcasts']) if (!db.all(`PRAGMA table_info(${t})`).some(c => c.name === 'media_id')) raw.exec(`ALTER TABLE ${t} ADD COLUMN media_id TEXT`)
 raw.exec('CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY, w INTEGER, h INTEGER, size INTEGER, thumb TEXT, created_at INTEGER)')
 
-// ---------- Enkripsi: kunci induk dijaga Android Keystore dan dikirim saat proses mulai ----------
-const MASTER = process.env.WA_MASTER ? Buffer.from(process.env.WA_MASTER, 'hex') : crypto.createHash('sha256').update('mode-pengembangan').digest()
-delete process.env.WA_MASTER
+// ---------- Enkripsi nilai ----------
 export function seal(text, key = MASTER) {
   const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', key, iv)
   return Buffer.concat([iv, c.update(text, 'utf8'), c.final(), c.getAuthTag()]).toString('base64')
@@ -167,3 +169,7 @@ export function pruneOld() {
   db.run('DELETE FROM logs WHERE id<(SELECT MAX(id) FROM logs)-5000')
   cleanMedia()
 }
+
+if (opened.note === 'converted') log('Sistem', 'Database sekarang terenkripsi')
+if (opened.note === 'failed') log('Sistem', 'Database belum bisa dienkripsi', opened.error.message + '. Dicoba lagi saat server dinyalakan berikutnya.', 'error')
+if (opened.note === 'unreadable') log('Sistem', 'Data lama tidak bisa dibuka', 'Kunci enkripsi di HP ini sudah berganti. Pulihkan dari file cadangan.', 'error')

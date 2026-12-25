@@ -125,12 +125,18 @@ public class NodeService extends Service {
     }
 
     private byte[] masterKey(PrintStream log) throws Exception {
-        try { return App.masterKey(this); } catch (Exception e) {
-            // Kunci di Keystore hilang (misalnya kunci layar direset): buat baru, nomor perlu ditautkan ulang
-            log.println("Kunci lama tidak bisa dibuka, membuat kunci baru: " + e);
-            new File(getFilesDir(), "master.bin").delete();
-            return App.masterKey(this);
+        // Seluruh database bergantung pada kunci ini. Keystore kadang gagal sesaat, jadi coba lagi dulu.
+        Exception last = null;
+        for (int i = 0; i < 6; i++) {
+            try { return App.masterKey(this); } catch (Exception e) { last = e; log.println("Kunci belum bisa dibuka: " + e); }
+            Thread.sleep(2000);
         }
+        boolean lost = last instanceof java.security.UnrecoverableKeyException || last instanceof javax.crypto.AEADBadTagException
+                || last instanceof android.security.keystore.KeyPermanentlyInvalidatedException;
+        if (!lost) throw last; // service dinyalakan ulang dan mencoba lagi, data tidak disentuh
+        log.println("Kunci lama hilang permanen, membuat kunci baru");
+        new File(getFilesDir(), "master.bin").delete();
+        return App.masterKey(this);
     }
 
     private static String hex(byte[] b) {

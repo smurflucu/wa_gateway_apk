@@ -48,7 +48,8 @@ final class App {
         KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
         ks.load(null);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        if (f.exists() && ks.containsAlias("gateway")) {
+        if (f.exists()) {
+            if (!ks.containsAlias("gateway")) throw new java.security.UnrecoverableKeyException("kunci tidak ada di Keystore");
             byte[] b = readBytes(new FileInputStream(f));
             cipher.init(Cipher.DECRYPT_MODE, (SecretKey) ks.getKey("gateway", null), new GCMParameterSpec(128, b, 0, 12));
             return cipher.doFinal(b, 12, b.length - 12);
@@ -61,8 +62,10 @@ final class App {
         new SecureRandom().nextBytes(key);
         byte[] iv = cipher.getIV(), enc = cipher.doFinal(key), all = Arrays.copyOf(iv, iv.length + enc.length);
         System.arraycopy(enc, 0, all, iv.length, enc.length);
-        FileOutputStream o = new FileOutputStream(f);
+        File tmp = new File(c.getFilesDir(), "master.tmp");
+        FileOutputStream o = new FileOutputStream(tmp);
         try { o.write(all); o.getFD().sync(); } finally { o.close(); }
+        if (!tmp.renameTo(f)) throw new IOException("Kunci tidak bisa disimpan");
         return key;
     }
 

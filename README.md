@@ -13,6 +13,10 @@ Gateway WhatsApp yang jalan sepenuhnya di satu HP Android (arm64, Android 7 ke a
 | `java`, `native` | Aplikasi Android dan jembatan ke Node.js 18 |
 | `test` | `run.mjs` uji otomatis, `demo.mjs` server contoh; keduanya memakai WhatsApp tiruan |
 
+## Enkripsi
+
+Seluruh database (chat, nomor, kontak, aturan, log) dienkripsi AES-256-XTS per blok, gambar dengan AES-256-GCM. Kuncinya acak per HP dan dijaga Android Keystore, jadi file data tidak bisa dibuka di perangkat lain. Kalau kunci hilang (misalnya aplikasi di-uninstall), data hanya kembali dari file cadangan. File ekspor CSV tidak terenkripsi.
+
 ## API lokal
 
 Alamat `http://127.0.0.1:8787/api/v1`, header `X-API-Key`. Mode LAN memakai port 8788.
