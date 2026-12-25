@@ -5,7 +5,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
-import { db, DATA, settings, saveSettings, log, fail, normalizePhone, toChat, pruneOld, seal, open } from './store.js'
+import { db, DATA, settings, saveSettings, log, fail, normalizePhone, toChat, pruneOld, seal, open, putMedia, getMedia, cleanMedia } from './store.js'
 import * as wa from './wa.js'
 import * as ai from './ai.js'
 import { startWebhook, deliver } from './webhook.js'
@@ -39,6 +39,9 @@ const oneOf = (v, name, list) => { if (!list.includes(v)) throw fail(400, `${nam
 const time = v => { if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(v || '')) throw fail(400, 'Jam tidak valid'); return v }
 const session = v => { const s = db.get('SELECT * FROM sessions WHERE id=?', Number(v)); if (!s) throw fail(404, 'Pilih nomor pengirim'); return s.id }
 const exists = (t, id) => { const r = db.get(`SELECT * FROM ${t} WHERE id=?`, Number(id)); if (!r) throw fail(404, 'Data tidak ditemukan'); return r }
+
+const media = v => { if (!v) return null; exists2(v); return String(v) }
+const exists2 = id => { if (!db.get('SELECT id FROM media WHERE id=?', String(id))) throw fail(400, 'Gambar tidak ditemukan. Pilih ulang gambarnya.') }
 
 // ---------- Login ----------
 const logins = new Map() // hash token -> { id, at, device }
@@ -157,14 +160,20 @@ route('POST session/delete', 2, async b => { await wa.removeSession(session(b.id
 route('GET groups', 1, q => wa.groups(session(q.session_id)))
 
 route('GET chats', 1, chats)
+route('POST media', 1, b => {
+  const buf = Buffer.from(String(b.data || ''), 'base64')
+  if (buf.length > 3e6) throw fail(413, 'Gambar terlalu besar')
+  return { id: putMedia(buf, b) }
+})
+route('GET media', 1, q => ({ data: getMedia(q.id).data.toString('base64') }))
 route('GET chat', 1, q => {
   const sid = Number(q.session_id), chat = toChat(q.chat)
-  const rows = db.all('SELECT * FROM messages WHERE session_id=? AND chat=? AND id<? ORDER BY id DESC LIMIT 60', sid, chat, Number(q.before) || 1e15).reverse()
+  const rows = db.all('SELECT m.*,g.w,g.h FROM messages m LEFT JOIN media g ON g.id=m.media_id WHERE m.session_id=? AND m.chat=? AND m.id<? ORDER BY m.id DESC LIMIT 60', sid, chat, Number(q.before) || 1e15).reverse()
   const last = db.get(`SELECT MAX(id) i FROM messages WHERE session_id=? AND chat=? AND direction='in'`, sid, chat).i || 0
   if (!q.before) db.run('INSERT INTO chats(session_id,chat,read_id) VALUES(?,?,?) ON CONFLICT DO UPDATE SET read_id=excluded.read_id', sid, chat, last)
-  return { name: chatName(sid, chat), more: rows.length === 60, saved: Boolean(db.get('SELECT id FROM contacts WHERE phone=?', chat)), messages: rows.map(m => ({ id: m.id, out: m.direction === 'out', body: m.body, kind: m.kind, status: m.status, ack: m.ack, error: m.error, origin: m.origin, at: m.created_at, sender: chat.endsWith('@g.us') && m.direction === 'in' ? chatName(sid, m.sender || '') : '' })) }
+  return { name: chatName(sid, chat), more: rows.length === 60, saved: Boolean(db.get('SELECT id FROM contacts WHERE phone=?', chat)), messages: rows.map(m => ({ id: m.id, out: m.direction === 'out', body: m.body, kind: m.kind, media: m.media_id, w: m.w, h: m.h, status: m.status, ack: m.ack, error: m.error, origin: m.origin, at: m.created_at, sender: chat.endsWith('@g.us') && m.direction === 'in' ? chatName(sid, m.sender || '') : '' })) }
 })
-route('POST send', 1, b => ({ id: wa.enqueue(session(b.session_id), toChat(b.to), b.text, 'manual') }))
+route('POST send', 1, b => ({ id: wa.enqueue(session(b.session_id), toChat(b.to), b.text, 'manual', { media_id: media(b.media_id) }) }))
 route('POST retry', 1, b => ({ id: wa.retry(Number(b.id)) }))
 route('POST draft', 1, b => { wa.decideDraft(Number(b.id), Boolean(b.ok), b.text); return {} })
 route('POST ai/draft', 1, async b => ({ text: await ai.generate(session(b.session_id), toChat(b.chat)) }))
@@ -198,7 +207,7 @@ route('POST rule', 2, b => {
   const match_type = oneOf(b.match_type, 'Kecocokan', ['contains', 'equals', 'starts_with', 'any']), action = oneOf(b.action || 'text', 'Tindakan', ['text', 'ai'])
   const row = {
     name: str(b.name, 'Nama', 60), session_id: b.session_id ? session(b.session_id) : null, match_type, keyword: match_type === 'any' ? '' : str(b.keyword, 'Kata kunci', 200),
-    win_from: b.win_from ? time(b.win_from) : '', win_to: b.win_to ? time(b.win_to) : '', action, reply: str(b.reply, 'Isi balasan', 5000, action === 'ai' ? 0 : 1),
+    win_from: b.win_from ? time(b.win_from) : '', win_to: b.win_to ? time(b.win_to) : '', action, media_id: media(b.media_id), reply: str(b.reply, 'Isi balasan', 5000, action === 'ai' || b.media_id ? 0 : 1),
     delay_max: num(b.delay_max, 'Jeda', 10, 300), priority: num(b.priority, 'Urutan', 1, 999), active: b.active !== false
   }
   if (Boolean(row.win_from) !== Boolean(row.win_to)) throw fail(400, 'Isi jam mulai dan jam selesai, atau kosongkan keduanya')
@@ -211,7 +220,7 @@ route('POST rule/delete', 2, b => { db.run('DELETE FROM auto_replies WHERE id=?'
 route('GET schedules', 1, () => db.all('SELECT * FROM schedules ORDER BY active DESC,next_run').map(s => ({ ...s, target_name: chatName(s.session_id, s.target) })))
 route('POST schedule', 2, b => {
   const repeat = oneOf(b.repeat, 'Pengulangan', ['once', 'weekly'])
-  const row = { name: str(b.name, 'Nama', 60), session_id: session(b.session_id), target: toChat(b.target), body: str(b.body, 'Isi pesan', 5000), repeat, at_time: time(b.at_time), at_date: '', days: '1111111', active: 1 }
+  const row = { name: str(b.name, 'Nama', 60), session_id: session(b.session_id), target: toChat(b.target), media_id: media(b.media_id), body: str(b.body, 'Isi pesan', 5000, b.media_id ? 0 : 1), repeat, at_time: time(b.at_time), at_date: '', days: '1111111', active: 1 }
   if (repeat === 'once') { if (!/^\d{4}-\d\d-\d\d$/.test(b.at_date || '')) throw fail(400, 'Tanggal wajib diisi'); row.at_date = b.at_date } else { if (!/^[01]{7}$/.test(b.days || '') || !b.days.includes('1')) throw fail(400, 'Pilih minimal satu hari'); row.days = b.days }
   row.next_run = wa.nextRun(row)
   if (row.next_run <= Date.now()) throw fail(400, 'Waktu jadwal sudah lewat')
@@ -238,7 +247,7 @@ route('POST broadcast', 1, (b, u) => {
   const at = b.scheduled_at ? Number(b.scheduled_at) : null
   if (at && at < Date.now()) throw fail(400, 'Waktu jadwal sudah lewat')
   const status = u.role === 'admin' ? (at ? 'scheduled' : 'running') : 'pending_approval'
-  const row = { name: str(b.name, 'Nama', 80), session_id: session(b.session_id), body: str(b.body, 'Isi pesan', 5000), delay: num(b.delay, 'Jeda', 5, 300), status, scheduled_at: at, created_by: u.username, created_at: Date.now() }
+  const row = { name: str(b.name, 'Nama', 80), session_id: session(b.session_id), media_id: media(b.media_id), body: str(b.body, 'Isi pesan', 5000, b.media_id ? 0 : 1), delay: num(b.delay, 'Jeda', 5, 300), status, scheduled_at: at, created_by: u.username, created_at: Date.now() }
   const id = db.tx(() => { const id = db.insert('broadcasts', row); for (const [phone, name] of list) db.insert('broadcast_targets', { broadcast_id: id, phone, name }); return id })
   log('Broadcast', `Broadcast "${row.name}" dibuat`, `${list.size} tujuan, oleh ${u.username}`)
   return { id, status }
@@ -268,6 +277,7 @@ route('POST messages/clear', 2, (b, u) => {
     db.run('DELETE FROM outbox WHERE message_id NOT IN(SELECT id FROM messages)')
     db.run('DELETE FROM chats WHERE NOT EXISTS(SELECT 1 FROM messages m WHERE m.session_id=chats.session_id AND m.chat=chats.chat)')
   })
+  cleanMedia(0)
   log('Sistem', 'Riwayat pesan dihapus', `${n} pesan, oleh ${u.username}`)
   return { deleted: n }
 })
@@ -400,7 +410,7 @@ const main = http.createServer(guard(async (req, url, reply, res) => {
   if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.host || '')) return reply(403, { detail: 'Alamat tidak diizinkan' })
   if (p.startsWith('/api/v1/')) return api(req, url, reply)
   if (req.method === 'GET' && (p === '/' || p === '/app.js' || p === '/app.css')) {
-    res.writeHead(200, { 'content-type': { '/': 'text/html', '/app.js': 'text/javascript', '/app.css': 'text/css' }[p] + '; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'" })
+    res.writeHead(200, { 'content-type': { '/': 'text/html', '/app.js': 'text/javascript', '/app.css': 'text/css' }[p] + '; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src blob:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'" })
     return res.end(fs.readFileSync(path.join(ROOT, 'ui', p === '/' ? 'index.html' : p.slice(1))))
   }
   if (p.startsWith('/internal/')) {

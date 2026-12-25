@@ -1,12 +1,12 @@
 // Sesi WhatsApp, antrean kirim, auto-reply, broadcast, dan jadwal
 import pino from 'pino'
 import makeWASocket, * as B from '@whiskeysockets/baileys'
-import { db, settings, log, fail, rand, seal, open, toChat } from './store.js'
+import { db, settings, log, fail, rand, seal, open, toChat, putMedia, getMedia } from './store.js'
 import { generate } from './ai.js'
 import { pushWebhook } from './webhook.js'
 
 const { proto, DisconnectReason } = B
-export const engine = { make: makeWASocket } // diganti tiruan saat pengujian
+export const engine = { make: makeWASocket, download: (m, sock) => B.downloadMediaMessage(m, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage }) } // diganti tiruan saat pengujian
 const logger = pino({ level: 'silent' })
 const live = new Map() // id sesi -> { sock, status, qr, code, error, retries, timer, busy, nextAt }
 const PRIO = { manual: 1, api: 1, auto: 2, ai: 2, schedule: 3, broadcast: 9 }
@@ -238,6 +238,7 @@ async function realNumber(sock, jid, alt) {
   jid = jid.replace(/:\d+@/, '@')
   return jid.endsWith('@s.whatsapp.net') ? jid.split('@')[0] : jid
 }
+let downloads = Promise.resolve()
 async function onMessage(id, sock, m, type) {
   const jid = m.key?.remoteJid
   if (!jid || m.key.fromMe || jid === 'status@broadcast' || jid.endsWith('@newsletter') || jid.endsWith('@broadcast')) return
@@ -256,6 +257,14 @@ async function onMessage(id, sock, m, type) {
     return n
   })
   pushWebhook(apiMessage(db.get('SELECT * FROM messages WHERE id=?', mid)))
+  const img = B.normalizeMessageContent(m.message)?.imageMessage
+  if (img && Number(img.fileLength || 0) <= 8e6) { // diunduh di belakang layar supaya pesan berikutnya tidak menunggu
+    downloads = downloads.then(async () => {
+      const buf = await timeout(engine.download(m, sock), 60000)
+      const media_id = putMedia(buf, { w: Number(img.width), h: Number(img.height) })
+      db.update('messages', mid, { media_id })
+    }).catch(e => log('Sistem', 'Gambar masuk tidak bisa diunduh', e.message))
+  }
   // Pesan lama yang baru tersinkron tidak dibalas otomatis
   if (type === 'notify' && !group && c.text && Date.now() - at < 600000) autoReply(id, chat, c.text).catch(e => log('Balasan', 'Balasan otomatis gagal', e.message, 'error'))
 }
@@ -291,21 +300,21 @@ async function autoReply(id, chat, text) {
   if (r.action === 'ai') {
     try { body = await generate(id, chat); draft = settings.ai_approval } catch (e) {
       log('AI', 'AI gagal membalas', e.message, 'error')
-      if (!r.reply) return // teks di aturan dipakai sebagai cadangan
+      if (!r.reply && !r.media_id) return // teks di aturan dipakai sebagai cadangan
     }
   }
-  enqueue(id, chat, body, r.action === 'ai' ? 'ai' : 'auto', { send_at: due, typing_ms: Math.round(typing), draft })
+  enqueue(id, chat, body, r.action === 'ai' ? 'ai' : 'auto', { send_at: due, typing_ms: Math.round(typing), draft, media_id: r.media_id })
 }
 
 // ---------- Antrean kirim: satu per nomor, tersimpan di database ----------
 export function enqueue(id, chat, body, origin, o = {}) {
   body = String(body ?? '').trim()
-  if (!body) throw fail(400, 'Isi pesan kosong')
+  if (!body && !o.media_id) throw fail(400, 'Isi pesan kosong')
   if (body.length > 10000) throw fail(400, 'Pesan terlalu panjang')
   if (!db.get('SELECT id FROM sessions WHERE id=?', id)) throw fail(404, 'Nomor pengirim tidak ada')
   const mid = db.tx(() => {
     // ID WhatsApp dibuat sekarang, jadi kirim ulang setelah service mati tidak menghasilkan pesan ganda
-    const m = db.insert('messages', { session_id: id, direction: 'out', chat, body, status: o.draft ? 'draft' : 'queued', wa_id: B.generateMessageIDV2(), origin, created_at: Date.now() })
+    const m = db.insert('messages', { session_id: id, direction: 'out', chat, body, media_id: o.media_id, kind: o.media_id ? 'gambar' : 'text', status: o.draft ? 'draft' : 'queued', wa_id: B.generateMessageIDV2(), origin, created_at: Date.now() })
     db.insert('outbox', { message_id: m, session_id: id, prio: PRIO[origin] || 5, typing_ms: o.typing_ms || 0, send_at: o.send_at || Date.now(), status: o.draft ? 'draft' : 'queued', target_id: o.target_id })
     return m
   })
@@ -326,7 +335,7 @@ export function decideDraft(mid, ok, text) {
 export function retry(mid) {
   const m = db.get(`SELECT * FROM messages WHERE id=? AND direction='out' AND status='failed'`, mid)
   if (!m) throw fail(404, 'Pesan gagal tidak ditemukan')
-  return enqueue(m.session_id, m.chat, m.body, 'manual')
+  return enqueue(m.session_id, m.chat, m.body, 'manual', { media_id: m.media_id })
 }
 function finish(o, status, error = '', extra = {}) {
   db.tx(() => {
@@ -355,6 +364,13 @@ async function resolveJid(sock, chat) {
 }
 const timeout = (p, ms) => { let t; return Promise.race([p, new Promise((_, j) => { t = setTimeout(() => j(new Error('Waktu kirim habis')), ms) })]).finally(() => clearTimeout(t)) }
 
+function outgoing(o) {
+  if (!o.media_id) return { text: o.body }
+  let g
+  try { g = getMedia(o.media_id) } catch (e) { throw Object.assign(e, { permanent: true }) }
+  // Ukuran dan gambar kecil sudah disiapkan aplikasi, jadi Baileys tidak butuh pustaka gambar tambahan
+  return { image: g.data, mimetype: 'image/jpeg', jpegThumbnail: g.thumb || '', ...(g.w && g.h && { width: g.w, height: g.h }), ...(o.body && { caption: o.body }) }
+}
 export async function pump(id) {
   const s = info(id)
   if (s.busy) return
@@ -363,20 +379,21 @@ export async function pump(id) {
     for (;;) {
       if (s.status !== 'connected' || !s.sock) return
       if (s.nextAt > Date.now()) await sleep(s.nextAt - Date.now())
-      const o = db.get(`SELECT o.*,m.chat,m.body,m.wa_id,m.origin,m.created_at FROM outbox o JOIN messages m ON m.id=o.message_id
+      const o = db.get(`SELECT o.*,m.chat,m.body,m.media_id,m.wa_id,m.origin,m.created_at FROM outbox o JOIN messages m ON m.id=o.message_id
         WHERE o.session_id=? AND o.status='queued' AND o.send_at<=? ORDER BY o.prio,o.send_at,o.id LIMIT 1`, id, Date.now())
       if (!o) return
       const sock = s.sock
       if (!sock || s.status !== 'connected') return
       db.update('outbox', o.id, { status: 'sending' })
       try {
+        const content = outgoing(o)
         const jid = await timeout(resolveJid(sock, o.chat), 20000)
         if (o.typing_ms) {
           await sock.sendPresenceUpdate('composing', jid).catch(() => {})
           await sleep(o.typing_ms)
           await sock.sendPresenceUpdate('paused', jid).catch(() => {})
         }
-        const r = await timeout(sock.sendMessage(jid, { text: o.body }, { messageId: o.wa_id }), 45000)
+        const r = await timeout(sock.sendMessage(jid, content, { messageId: o.wa_id }), o.media_id ? 120000 : 45000)
         finish(o, 'sent', '', { proto: r?.message ? Buffer.from(proto.Message.encode(r.message).finish()).toString('base64') : null })
       } catch (e) {
         if (!db.get('SELECT id FROM outbox WHERE id=?', o.id)) return // nomor dihapus saat mengirim
@@ -407,7 +424,7 @@ function tick() {
       const next = x.repeat === 'once' ? null : nextRun(x, now)
       db.update('schedules', x.id, { next_run: next, active: next ? 1 : 0 })
       if (now - x.next_run > 36e5) log('Jadwal', `Jadwal "${x.name}" dilewati`, 'HP mati atau server berhenti pada waktunya', 'error')
-      else enqueue(x.session_id, x.target, fill(x.body, contactName(x.session_id, x.target)), 'schedule')
+      else enqueue(x.session_id, x.target, fill(x.body, contactName(x.session_id, x.target)), 'schedule', { media_id: x.media_id })
     })
   }
   db.run(`UPDATE broadcasts SET status='running' WHERE status='scheduled' AND scheduled_at<=?`, now)
@@ -427,7 +444,7 @@ function tick() {
     db.tx(() => {
       db.update('broadcasts', b.id, { note: '' })
       db.update('broadcast_targets', t.id, { status: 'queued' })
-      enqueue(b.session_id, t.phone, fill(b.body, t.name || contactName(b.session_id, t.phone)), 'broadcast', { target_id: t.id })
+      enqueue(b.session_id, t.phone, fill(b.body, t.name || contactName(b.session_id, t.phone)), 'broadcast', { target_id: t.id, media_id: b.media_id })
     })
   }
   for (const o of db.all(`SELECT o.*,m.chat,m.origin FROM outbox o JOIN messages m ON m.id=o.message_id WHERE o.status='queued' AND m.created_at<?`, now - settings.queue_ttl_h * 36e5)) finish(o, 'failed', 'Terlalu lama di antrean')

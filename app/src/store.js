@@ -61,6 +61,9 @@ CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, level TEXT, title TEXT, detail TEXT DEFAULT '', at INTEGER);
 `)
 
+for (const t of ['messages', 'auto_replies', 'schedules', 'broadcasts']) if (!db.all(`PRAGMA table_info(${t})`).some(c => c.name === 'media_id')) raw.exec(`ALTER TABLE ${t} ADD COLUMN media_id TEXT`)
+raw.exec('CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY, w INTEGER, h INTEGER, size INTEGER, thumb TEXT, created_at INTEGER)')
+
 // ---------- Enkripsi: kunci induk dijaga Android Keystore dan dikirim saat proses mulai ----------
 const MASTER = process.env.WA_MASTER ? Buffer.from(process.env.WA_MASTER, 'hex') : crypto.createHash('sha256').update('mode-pengembangan').digest()
 delete process.env.WA_MASTER
@@ -72,6 +75,35 @@ export function open(sealed, key = MASTER) {
   const b = Buffer.from(sealed, 'base64'), d = crypto.createDecipheriv('aes-256-gcm', key, b.subarray(0, 12))
   d.setAuthTag(b.subarray(-16))
   return Buffer.concat([d.update(b.subarray(12, -16)), d.final()]).toString('utf8')
+}
+
+// ---------- Gambar: disimpan terenkripsi, satu file per gambar ----------
+const MEDIA = path.join(DATA, 'media')
+fs.mkdirSync(MEDIA, { recursive: true, mode: 0o700 })
+const mediaFile = id => path.join(MEDIA, id + '.bin')
+export function putMedia(buf, { w, h, thumb } = {}) {
+  const jpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff
+  if (!jpeg) throw fail(400, 'Format gambar tidak didukung')
+  if (buf.length > 8e6) throw fail(413, 'Gambar terlalu besar')
+  const id = crypto.randomBytes(16).toString('hex'), iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', MASTER, iv)
+  fs.writeFileSync(mediaFile(id), Buffer.concat([iv, c.update(buf), c.final(), c.getAuthTag()]), { mode: 0o600 })
+  const n = v => (Number.isInteger(v) && v > 0 && v < 20000 ? v : null)
+  db.insert('media', { id, w: n(w), h: n(h), size: buf.length, thumb: typeof thumb === 'string' && /^[A-Za-z0-9+/=]{1,30000}$/.test(thumb) ? thumb : null, created_at: Date.now() })
+  return id
+}
+export function getMedia(id) {
+  const m = db.get('SELECT * FROM media WHERE id=?', String(id))
+  if (!m || !fs.existsSync(mediaFile(m.id))) throw fail(404, 'Gambar sudah tidak ada')
+  const b = fs.readFileSync(mediaFile(m.id)), d = crypto.createDecipheriv('aes-256-gcm', MASTER, b.subarray(0, 12))
+  d.setAuthTag(b.subarray(-16))
+  return { ...m, data: Buffer.concat([d.update(b.subarray(12, -16)), d.final()]) }
+}
+/** Menghapus gambar yang tidak lagi dipakai pesan, aturan, jadwal, atau broadcast mana pun. */
+export function cleanMedia(minAge = 864e5) {
+  const used = ['messages', 'auto_replies', 'schedules', 'broadcasts'].map(t => `SELECT media_id FROM ${t} WHERE media_id IS NOT NULL`).join(' UNION ')
+  for (const { id } of db.all(`SELECT id FROM media WHERE created_at<=? AND id NOT IN(${used})`, Date.now() - minAge)) {
+    fs.rmSync(mediaFile(id), { force: true }); db.run('DELETE FROM media WHERE id=?', id)
+  }
 }
 
 // ---------- Pengaturan ----------
@@ -133,4 +165,5 @@ export function pruneOld() {
   }
   db.run(`DELETE FROM outbox WHERE status IN('done','failed','cancelled')`)
   db.run('DELETE FROM logs WHERE id<(SELECT MAX(id) FROM logs)-5000')
+  cleanMedia()
 }

@@ -31,7 +31,8 @@ import org.json.JSONObject;
 
 public class MainActivity extends Activity {
     private static final String BASE = App.BASE;
-    private static final int SAVE = 11, OPEN = 12, CONTACT = 13, UNLOCK = 14;
+    private static final int SAVE = 11, OPEN = 12, CONTACT = 13, UNLOCK = 14, FILES = 15;
+    private ValueCallback<Uri[]> chooser; // halaman menunggu gambar yang dipilih
     private volatile String pending; // isi file yang menunggu lokasi simpan
     private WebView web;
     private LinearLayout splash;
@@ -47,9 +48,17 @@ public class MainActivity extends Activity {
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setDomStorageEnabled(true);
         web.getSettings().setAllowFileAccess(false);
-        web.getSettings().setAllowContentAccess(false);
         web.addJavascriptInterface(new Bridge(), "HP");
-        web.setWebChromeClient(new WebChromeClient()); // supaya dialog konfirmasi muncul
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                if (chooser != null) chooser.onReceiveValue(null);
+                chooser = cb;
+                try {
+                    startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"), FILES);
+                } catch (Exception e) { chooser = null; toast("Galeri tidak bisa dibuka"); return false; }
+                return true;
+            }
+        }); // supaya dialog konfirmasi muncul
         web.setWebViewClient(new WebViewClient() {
             // Halaman luar tidak boleh dibuka di sini karena punya akses ke jembatan "HP"
             @SuppressWarnings("deprecation")
@@ -131,6 +140,11 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onActivityResult(final int code, int result, final Intent data) {
+        if (code == FILES) {
+            if (chooser != null) chooser.onReceiveValue(result == RESULT_OK && data != null && data.getData() != null ? new Uri[] {data.getData()} : null);
+            chooser = null;
+            return;
+        }
         if (code == UNLOCK) { if (result == RESULT_OK) unlock(); return; }
         if (result != RESULT_OK || data == null || data.getData() == null) { if (code == SAVE) js("saved"); return; }
         final Uri uri = data.getData();
