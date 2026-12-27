@@ -69,12 +69,43 @@ final class App {
         return key;
     }
 
-    static String http(String method, String path, String header, String value) throws IOException {
+    /**
+     * Memastikan yang menjawab di port ini benar server kita. Aplikasi lain di HP bisa saja menempati port yang sama
+     * untuk mencuri token atau menampilkan halaman login palsu.
+     */
+    static void verify(Context c) throws IOException {
+        String secret = token(c, "internal");
+        if (secret.isEmpty()) throw new IOException("Server belum siap");
+        byte[] n = new byte[32];
+        new SecureRandom().nextBytes(n);
+        String nonce = hex(n), proof = http("GET", "/hello?n=" + nonce, "x-hello", "1").trim();
+        try {
+            javax.crypto.Mac m = javax.crypto.Mac.getInstance("HmacSHA256");
+            m.init(new javax.crypto.spec.SecretKeySpec(secret.getBytes("UTF-8"), "HmacSHA256"));
+            String want = hex(m.doFinal(("hello:" + nonce).getBytes("UTF-8")));
+            if (!java.security.MessageDigest.isEqual(want.getBytes("UTF-8"), proof.getBytes("UTF-8"))) throw new IOException("Port " + PORT + " dipakai aplikasi lain");
+        } catch (java.security.GeneralSecurityException e) { throw new IOException(e.toString()); }
+    }
+
+    /** Permintaan bertoken: tokennya baru dikirim setelah server terbukti asli. */
+    static String call(Context c, String method, String path, String name) throws IOException {
+        verify(c);
+        return http(method, path, "app".equals(name) ? "x-app-token" : "x-internal", token(c, name));
+    }
+
+    private static String hex(byte[] b) {
+        StringBuilder s = new StringBuilder();
+        for (byte x : b) s.append(Character.forDigit((x >> 4) & 15, 16)).append(Character.forDigit(x & 15, 16));
+        return s.toString();
+    }
+
+    private static String http(String method, String path, String header, String value) throws IOException {
         HttpURLConnection c = (HttpURLConnection) new URL(BASE + path).openConnection(java.net.Proxy.NO_PROXY);
         try {
             c.setRequestMethod(method);
             c.setConnectTimeout(1500);
             c.setReadTimeout(5000);
+            c.setInstanceFollowRedirects(false);
             c.setRequestProperty(header, value);
             int code = c.getResponseCode();
             return new String(readBytes(code < 400 ? c.getInputStream() : c.getErrorStream()), "UTF-8");

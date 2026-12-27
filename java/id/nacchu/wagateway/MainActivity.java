@@ -9,11 +9,14 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PersistableBundle;
 import android.os.PowerManager;
 import android.provider.ContactsContract.CommonDataKinds.Phone;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
+import android.view.Window;
+import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -43,7 +46,9 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         alive = true;
+        applyPrivacy();
         FrameLayout root = new FrameLayout(this);
+        root.setFilterTouchesWhenObscured(true); // sentuhan ditolak kalau tertutup jendela aplikasi lain
         web = new WebView(this);
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setDomStorageEnabled(true);
@@ -73,6 +78,14 @@ public class MainActivity extends Activity {
         setContentView(root);
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[] {"android.permission.POST_NOTIFICATIONS"}, 1);
         waitForServer();
+    }
+
+    /** Isi chat tidak tampil di daftar aplikasi terbaru, dan jendela melayang aplikasi lain disembunyikan. */
+    private void applyPrivacy() {
+        boolean hide = getPreferences(MODE_PRIVATE).getBoolean("secure", false);
+        getWindow().setFlags(hide ? WindowManager.LayoutParams.FLAG_SECURE : 0, WindowManager.LayoutParams.FLAG_SECURE);
+        try { if (Build.VERSION.SDK_INT >= 33) Activity.class.getMethod("setRecentsScreenshotEnabled", boolean.class).invoke(this, false); } catch (Exception ignored) { }
+        try { if (Build.VERSION.SDK_INT >= 31) Window.class.getMethod("setHideOverlayWindows", boolean.class).invoke(getWindow(), true); } catch (Exception ignored) { }
     }
 
     @Override protected void onStart() { super.onStart(); App.startServer(this); }
@@ -110,7 +123,7 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() { public void run() {
             for (int i = 0; alive && !loaded; i++) {
                 final String key = App.token(MainActivity.this, "app");
-                if (!key.isEmpty() && ready(key)) {
+                if (!key.isEmpty() && ready()) {
                     loaded = true;
                     runOnUiThread(new Runnable() { public void run() {
                         if (!alive) return;
@@ -129,8 +142,8 @@ public class MainActivity extends Activity {
         } }).start();
     }
 
-    private static boolean ready(String key) {
-        try { return App.http("GET", "/ui/status", "x-app-token", key).contains("\"setup\""); } catch (Exception e) { return false; }
+    private boolean ready() {
+        try { return App.call(this, "GET", "/ui/status", "app").contains("\"setup\""); } catch (Exception e) { return false; }
     }
 
     private void js(final String fn, final String... args) {
@@ -167,7 +180,7 @@ public class MainActivity extends Activity {
 
     private void unlock() {
         new Thread(new Runnable() { public void run() {
-            try { js("onUnlock", App.http("POST", "/internal/unlock", "x-internal", App.token(MainActivity.this, "internal"))); }
+            try { js("onUnlock", App.call(MainActivity.this, "POST", "/internal/unlock", "internal")); }
             catch (Exception e) { toast("Server belum menyala"); }
         } }).start();
     }
@@ -197,7 +210,13 @@ public class MainActivity extends Activity {
 
     private class Bridge {
         @JavascriptInterface public void copy(String text) {
-            ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Gateway WA", text));
+            ClipData d = ClipData.newPlainText("Gateway WA", text);
+            try { // Android 13 ke atas: isi yang disalin tidak ditampilkan di pratinjau papan klip
+                PersistableBundle x = new PersistableBundle();
+                x.putBoolean("android.content.extra.IS_SENSITIVE", true);
+                if (Build.VERSION.SDK_INT >= 24) d.getDescription().getClass().getMethod("setExtras", PersistableBundle.class).invoke(d.getDescription(), x);
+            } catch (Exception ignored) { }
+            ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(d);
         }
         @JavascriptInterface public void openWhatsApp() {
             Intent i = getPackageManager().getLaunchIntentForPackage("com.whatsapp");
@@ -222,6 +241,11 @@ public class MainActivity extends Activity {
         }
         @JavascriptInterface public void shareLog() {
             runOnUiThread(new Runnable() { public void run() { MainActivity.this.shareLog(); } });
+        }
+        @JavascriptInterface public boolean isSecure() { return getPreferences(MODE_PRIVATE).getBoolean("secure", false); }
+        @JavascriptInterface public void secure(final boolean on) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("secure", on).apply();
+            runOnUiThread(new Runnable() { public void run() { applyPrivacy(); } });
         }
         @JavascriptInterface public boolean hasLock() { return ((KeyguardManager) getSystemService(KEYGUARD_SERVICE)).isDeviceSecure(); }
         @SuppressWarnings("deprecation")

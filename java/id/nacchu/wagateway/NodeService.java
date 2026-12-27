@@ -71,7 +71,7 @@ public class NodeService extends Service {
     private void sendBattery() {
         if (level < 0) return;
         try {
-            JSONObject j = new JSONObject(App.http("POST", "/internal/battery?level=" + level + "&charging=" + (charging ? 1 : 0), "x-internal", App.token(this, "internal")));
+            JSONObject j = new JSONObject(App.call(this, "POST", "/internal/battery?level=" + level + "&charging=" + (charging ? 1 : 0), "internal"));
             setSleeping(!j.getString("paused").isEmpty());
         } catch (Exception ignored) { } // server belum siap: dikirim ulang oleh thread status
     }
@@ -87,7 +87,7 @@ public class NodeService extends Service {
         NetworkRequest req = new NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build();
         ((ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE)).registerNetworkCallback(req, new ConnectivityManager.NetworkCallback() {
             @Override public void onAvailable(Network n) {
-                try { App.http("POST", "/internal/network", "x-internal", App.token(NodeService.this, "internal")); } catch (Exception ignored) { }
+                try { App.call(NodeService.this, "POST", "/internal/network", "internal"); } catch (Exception ignored) { }
             }
         });
         registerReceiver(new BroadcastReceiver() {
@@ -109,7 +109,7 @@ public class NodeService extends Service {
                 String t = "Server sedang menyala";
                 sendBattery();
                 try {
-                    JSONObject j = new JSONObject(App.http("GET", "/internal/state", "x-internal", App.token(NodeService.this, "internal")));
+                    JSONObject j = new JSONObject(App.call(NodeService.this, "GET", "/internal/state", "internal"));
                     int all = j.getInt("total"), up = j.getInt("connected"), q = j.getInt("queued");
                     t = all == 0 ? "Belum ada nomor WhatsApp" : up == all ? "Terhubung" : up + " dari " + all + " nomor terhubung";
                     if (!j.getString("paused").isEmpty()) t = "Dijeda. " + j.getString("paused");

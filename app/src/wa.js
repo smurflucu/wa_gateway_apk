@@ -226,7 +226,7 @@ function content(message) {
   const c = B.normalizeMessageContent(message)
   if (!c) return null
   const text = c.conversation || c.extendedTextMessage?.text || c.imageMessage?.caption || c.videoMessage?.caption || c.documentMessage?.caption || ''
-  const kind = c.imageMessage ? 'gambar' : c.videoMessage ? 'video' : c.audioMessage ? 'suara' : c.documentMessage ? 'dokumen' : c.stickerMessage ? 'stiker'
+  const kind = c.imageMessage ? 'gambar' : c.videoMessage ? 'video' : c.audioMessage ? 'suara' : c.documentMessage ? (/\.apk$/i.test(c.documentMessage.fileName || '') || /android\.package-archive/i.test(c.documentMessage.mimetype || '') ? 'aplikasi' : 'dokumen') : c.stickerMessage ? 'stiker'
     : c.locationMessage ? 'lokasi' : c.contactMessage ? 'kontak' : text ? 'text' : null
   return kind && { text, kind }
 }
@@ -288,6 +288,11 @@ export function matchRule(id, text) {
 const MONTHS = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember']
 const fill = (body, name) => body.replace(/\{\{?\s*(name|nama)\s*\}?\}/gi, () => name || '').replace(/\{\{?\s*tanggal\s*\}?\}/gi, () => { const d = new Date(); return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}` })
 export const contactName = (id, chat) => db.get('SELECT name FROM contacts WHERE phone=?', chat)?.name || db.get('SELECT name FROM chats WHERE session_id=? AND chat=?', id, chat)?.name || ''
+/** Tautan yang ditulis AI tapi tidak ada di instruksi pemilik: bisa hasil pancingan lawan bicara. */
+export function strangeLink(text, known) {
+  const hosts = [...text.matchAll(/(?:https?:\/\/|www\.)([^\s\/?#]+)|\b((?:[a-z0-9-]+\.)+(?:com|net|org|id|co|io|me|ly|link|site|xyz|top|info|app|online|shop|click|live|vip|cc|ru|cn|gg|to))\b/gi)].map(m => (m[1] || m[2]).toLowerCase().replace(/^www\./, ''))
+  return hosts.find(h => !known.toLowerCase().includes(h))
+}
 async function autoReply(id, chat, text) {
   const r = matchRule(id, text)
   if (!r) return
@@ -298,7 +303,11 @@ async function autoReply(id, chat, text) {
   let body = fill(r.reply, contactName(id, chat)), draft = false
   const due = Date.now() + total - typing
   if (r.action === 'ai') {
-    try { body = await generate(id, chat); draft = settings.ai_approval } catch (e) {
+    try {
+      body = await generate(id, chat); draft = settings.ai_approval
+      const link = !draft && strangeLink(body, settings.ai_prompt + ' ' + r.reply)
+      if (link) { draft = true; log('AI', 'Balasan AI ditahan untuk diperiksa', 'Berisi tautan yang tidak ada di instruksi: ' + link, 'error') }
+    } catch (e) {
       log('AI', 'AI gagal membalas', e.message, 'error')
       if (!r.reply && !r.media_id) return // teks di aturan dipakai sebagai cadangan
     }

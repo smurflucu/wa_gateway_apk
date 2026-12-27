@@ -8,7 +8,7 @@ import { createRequire } from 'node:module'
 import { db, DATA, settings, saveSettings, log, fail, normalizePhone, toChat, pruneOld, seal, open, putMedia, getMedia, cleanMedia } from './store.js'
 import * as wa from './wa.js'
 import * as ai from './ai.js'
-import { startWebhook, deliver } from './webhook.js'
+import { startWebhook, deliver, safeUrl, isPrivate } from './webhook.js'
 const qrcode = createRequire(import.meta.url)('qrcode-generator')
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
@@ -301,7 +301,7 @@ const CHECK = {
   gap_min: v => num(v, 'Jeda minimum', 1, 60), gap_max: v => num(v, 'Jeda maksimum', 1, 120), broadcast_daily: v => num(v, 'Batas broadcast', 1, 2000), queue_ttl_h: v => num(v, 'Batas antrean', 1, 168), reply_per_hour: v => num(v, 'Batas balasan', 1, 60),
   bat_on: Boolean, bat_charge_only: Boolean, bat_stop: v => Math.round(num(v, 'Batas jeda', 5, 90)), bat_resume: v => Math.round(num(v, 'Batas lanjut', 6, 100)),
   retention_days: v => num(v, 'Lama riwayat', 0, 3650), autolock_min: v => num(v, 'Kunci otomatis', 0, 1440), ai_context: v => num(v, 'Jumlah pesan', 1, 30), save_groups: Boolean, lan: Boolean, webhook_on: Boolean, ai_on: Boolean, ai_mask: Boolean, ai_approval: Boolean,
-  webhook_url: v => { const s = String(v || '').trim(); if (s && !/^https?:\/\/[^\s/]+/.test(s)) throw fail(400, 'Alamat webhook harus diawali http:// atau https://'); return s },
+  webhook_url: v => { const s = String(v || '').trim(); if (s && !/^https?:\/\/[^\s/]+/.test(s)) throw fail(400, 'Alamat webhook harus diawali http:// atau https://'); if (s && !safeUrl(s)) throw fail(400, 'Alamat di internet harus memakai https://. http:// hanya untuk HP ini atau jaringan lokal.'); return s },
   ai_provider: v => oneOf(v, 'Penyedia', ['gemini', 'openai']), ai_base: v => { if (!/^https:\/\/[^\s/]+/.test(v || '')) throw fail(400, 'Alamat AI harus diawali https://'); return String(v).trim() }, ai_key: v => str(v, 'API key', 400),
   ai_models: v => { const l = [...new Set((Array.isArray(v) ? v : []).map(x => String(x).trim()).filter(Boolean))].slice(0, 12); if (!l.length) throw fail(400, 'Isi minimal satu model'); return l }, ai_prompt: v => str(v, 'Instruksi', 4000)
 }
@@ -343,7 +343,12 @@ route('POST restore', 2, b => {
   try { const f = JSON.parse(b.text); if (f.app !== 'gateway-wa') throw 0; d = JSON.parse(open(f.data, derive(b.password, f.salt))) } catch { throw fail(400, 'File cadangan atau kata sandinya salah') }
   const sid = db.get('SELECT id FROM sessions ORDER BY id LIMIT 1')?.id
   const conf = {}
-  for (const k of BK) if (k in (d.settings || {}) && !(k === 'webhook_url' && !d.settings[k])) conf[k] = CHECK[k](d.settings[k])
+  for (const k of BK) if (k in (d.settings || {}) && !(k === 'webhook_url' && !safeUrl(d.settings[k]))) conf[k] = CHECK[k](d.settings[k])
+  // File cadangan dari orang lain tidak boleh mengalihkan API key atau isi chat ke alamat miliknya
+  const ai_off = Boolean(settings.ai_key) && ['ai_provider', 'ai_base'].some(k => k in conf && conf[k] !== settings[k])
+  const webhook_off = settings.webhook_on && 'webhook_url' in conf && conf.webhook_url !== settings.webhook_url
+  if (ai_off) Object.assign(conf, { ai_key: '', ai_on: false })
+  if (webhook_off) conf.webhook_on = false
   db.tx(() => {
     for (const t in TABLES) {
       if (t === 'schedules' && !sid) continue
@@ -352,15 +357,15 @@ route('POST restore', 2, b => {
     }
     saveSettings(conf)
   })
-  log('Sistem', 'Cadangan dipulihkan')
-  return { schedules_off: Boolean(sid && d.schedules?.length), schedules_skipped: Boolean(!sid && d.schedules?.length) }
+  log('Sistem', 'Cadangan dipulihkan', [ai_off && 'API key AI dihapus karena alamat AI berubah', webhook_off && 'webhook dimatikan karena alamatnya berubah'].filter(Boolean).join(', '))
+  return { ai_off, webhook_off, schedules_off: Boolean(sid && d.schedules?.length), schedules_skipped: Boolean(!sid && d.schedules?.length) }
 })
 
 // ---------- API untuk aplikasi lain ----------
 const hits = new Map()
 setInterval(() => hits.clear(), 60000).unref()
 async function api(req, url, reply) {
-  if (req.method === 'GET' && url.pathname === '/api/v1/health') return reply(200, { status: 'ok', version: VERSION, sessions: sessions().map(s => ({ id: s.id, status: s.status })) })
+  if (req.method === 'GET' && url.pathname === '/api/v1/health') return reply(200, { status: 'ok' })
   const ip = req.socket.remoteAddress, n = (hits.get(ip) || 0) + 1
   hits.set(ip, n)
   if (n > 100) return reply(429, { detail: 'Terlalu banyak permintaan. Batasnya 100 per menit.' })
@@ -409,6 +414,12 @@ const main = http.createServer(guard(async (req, url, reply, res) => {
   const p = url.pathname
   if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.host || '')) return reply(403, { detail: 'Alamat tidak diizinkan' })
   if (p.startsWith('/api/v1/')) return api(req, url, reply)
+  if (req.method === 'GET' && p === '/hello') { // bukti ke kode Android bahwa ini server yang asli
+    const n = url.searchParams.get('n') || ''
+    if (!/^[0-9a-f]{64}$/.test(n)) return reply(400, {})
+    res.writeHead(200, { 'content-type': 'text/plain', 'cache-control': 'no-store' })
+    return res.end(crypto.createHmac('sha256', INTERNAL_TOKEN).update('hello:' + n).digest('hex'))
+  }
   if (req.method === 'GET' && (p === '/' || p === '/app.js' || p === '/app.css')) {
     res.writeHead(200, { 'content-type': { '/': 'text/html', '/app.js': 'text/javascript', '/app.css': 'text/css' }[p] + '; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src blob:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'" })
     return res.end(fs.readFileSync(path.join(ROOT, 'ui', p === '/' ? 'index.html' : p.slice(1))))
@@ -437,7 +448,7 @@ let lan = null
 function setLan(on) {
   if (lan) { lan.close(); lan.closeAllConnections?.(); lan = null }
   if (!on) return
-  lan = http.createServer(guard((req, url, reply) => (url.pathname.startsWith('/api/v1/') ? api(req, url, reply) : reply(404, { detail: 'Tidak ditemukan' }))))
+  lan = http.createServer(guard((req, url, reply) => !isPrivate(req.socket.remoteAddress) ? reply(403, { detail: 'Hanya untuk jaringan lokal' }) : (url.pathname.startsWith('/api/v1/') ? api(req, url, reply) : reply(404, { detail: 'Tidak ditemukan' }))))
   lan.on('error', e => log('Sistem', 'Mode LAN gagal menyala', e.message, 'error'))
   lan.listen(LAN_PORT, '0.0.0.0')
 }
